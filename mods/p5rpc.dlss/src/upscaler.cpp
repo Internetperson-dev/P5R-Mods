@@ -470,6 +470,10 @@ void logFailure(const char *step, NVSDK_NGX_Result result) {
     if (NVSDK_NGX_FAILED(result) || DlssFeature.handle == nullptr) {
         DlssFeature = {};
         logFailure("feature creation", result);
+        // Retrying a failed creation on every frame repeats the NGX failure until the game
+        // crashes. Turn DLSS off for the rest of the session instead.
+        IsDlssUnavailable = true;
+        core::writeLog("DLSS is off: stopping feature creation after this failure.");
         return std::nullopt;
     }
 

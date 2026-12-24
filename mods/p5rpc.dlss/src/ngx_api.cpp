@@ -2,7 +2,9 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
+#include "core/hook.h"
 #include "core/log.h"
 #include "ngx_api.h"
 
@@ -13,6 +15,71 @@ constexpr const char *project_id = "a3f0c6d2-5e1b-4c7a-9d84-2b6e1f0c9a57";
 constexpr const char *engine_version = "1.0";
 constexpr const wchar_t *core_file_name =
     L"\\_nvngx.dll";        // appended to the NGX core folder
+
+// NVAPI interface IDs for the D3D11 CUDA interop path that NGX's cubin kernels use
+// (`nvapi_interface.h`). Proton's `nvapi64.dll` (dxvk-nvapi) implements the cubin launch and
+// texture-object calls, but leaves these two view-object calls unimplemented.
+constexpr uint32_t cuda_independent_view_id = 0x34D2AFA8;
+constexpr uint32_t cuda_merged_texture_sampler_id = 0x5D637D8F;
+constexpr uint32_t create_uav_id = 0x74A497A1;
+constexpr uint32_t create_srv_id = 0x65CB431E;
+constexpr uint32_t create_sampler_id = 0x89ECA416;
+constexpr uint32_t get_cuda_texture_object_id = 0x9006FA68;
+
+// `NvAPI_Status` values (`nvapi_lite_common.h`).
+constexpr int nvapi_ok = 0;
+constexpr int nvapi_error = -1;
+constexpr int nvapi_no_implementation = -3;
+constexpr int nvapi_invalid_argument = -5;
+
+using QueryInterfaceFunction = void *(*)(uint32_t);
+using CreateUavFunction = int (*)(ID3D11Device *, ID3D11Resource *,
+                                  const D3D11_UNORDERED_ACCESS_VIEW_DESC *,
+                                  ID3D11UnorderedAccessView **, uint32_t *);
+using CreateSrvFunction = int (*)(ID3D11Device *, ID3D11Resource *,
+                                  const D3D11_SHADER_RESOURCE_VIEW_DESC *,
+                                  ID3D11ShaderResourceView **, uint32_t *);
+using CreateSamplerFunction = int (*)(ID3D11Device *, const D3D11_SAMPLER_DESC *,
+                                      ID3D11SamplerState **, uint32_t *);
+using GetCudaTextureObjectFunction = int (*)(ID3D11Device *, uint32_t, uint32_t, uint32_t *);
+
+// `NVAPI_D3D11_GET_CUDA_INDEPENDENT_VIEW_OBJECT_TYPE` (`nvapi.h`).
+enum CudaViewType : uint32_t {
+    cuda_view_surface = 0,
+    cuda_view_texture = 1,
+    cuda_view_sampler = 2,
+};
+
+// The first pointer of `NVAPI_D3D11_GET_CUDA_VIEW_OBJECT` is the view's `D3D11_*_DESC`.
+struct CudaViewObject {
+    const void *desc;
+    void *view;
+};
+
+// `NVAPI_D3D11_GET_CUDA_INDEPENDENT_VIEW_OBJECT_PARAMS` and
+// `NVAPI_D3D11_GET_CUDA_MERGED_TEXTURE_SAMPLER_OBJECT_PARAMS` on x64 (`nvapi.h`).
+struct CudaIndependentViewParams {
+    size_t struct_size_in;
+    size_t struct_size_out;
+    ID3D11Device *device;
+    ID3D11Resource *resource;
+    uint32_t type;
+    CudaViewObject desc;
+    uint64_t handle;
+};
+
+struct CudaMergedTextureSamplerParams {
+    size_t struct_size_in;
+    size_t struct_size_out;
+    ID3D11Device *device;
+    ID3D11Resource *resource;
+    CudaViewObject tex_desc;
+    CudaViewObject sampler_desc;
+    uint64_t handle;
+};
+
+static_assert(sizeof(CudaIndependentViewParams) == 0x40);
+static_assert(sizeof(CudaMergedTextureSamplerParams) == 0x48);
 
 // A registry value under `HKEY_LOCAL_MACHINE`.
 struct RegistryValue {
@@ -195,6 +262,319 @@ std::string formatResult(NVSDK_NGX_Result result) {
 }
 
 
+// DXVK-NVAPI functions used to turn a D3D11 view into a CUDA object handle.
+struct CudaInteropFunctions {
+    CreateUavFunction create_uav = nullptr;
+    CreateSrvFunction create_srv = nullptr;
+    CreateSamplerFunction create_sampler = nullptr;
+    GetCudaTextureObjectFunction get_cuda_texture_object = nullptr;
+};
+
+constinit CudaInteropFunctions Interop = {};
+constinit QueryInterfaceFunction OriginalQueryInterface = nullptr;
+constinit bool IsCudaViewShimActive = false;
+
+// `resolveInterop` reads the DXVK-NVAPI functions through the unhooked query interface.
+bool resolveInterop(QueryInterfaceFunction query, CudaInteropFunctions *functions) {
+    auto resolve = [query](uint32_t id) -> void * { return query(id); };
+    functions->create_uav = reinterpret_cast<CreateUavFunction>(resolve(create_uav_id));
+    functions->create_srv = reinterpret_cast<CreateSrvFunction>(resolve(create_srv_id));
+    functions->create_sampler = reinterpret_cast<CreateSamplerFunction>(resolve(create_sampler_id));
+    functions->get_cuda_texture_object =
+        reinterpret_cast<GetCudaTextureObjectFunction>(resolve(get_cuda_texture_object_id));
+    return functions->create_uav != nullptr && functions->create_srv != nullptr &&
+           functions->create_sampler != nullptr && functions->get_cuda_texture_object != nullptr;
+}
+
+// DXVK's CUDA view handles have no implicit lifetime management, so every view behind a handle
+// given to NGX is kept alive for the rest of the session.
+std::vector<IUnknown *> &KeptViews = *new std::vector<IUnknown *>();
+
+void keepView(IUnknown *view) {
+    if (view != nullptr) {
+        view->AddRef();
+        KeptViews.push_back(view);
+    }
+}
+
+// `typedFormat` converts a typeless texture format to a typed one for a view created from the
+// resource alone; NGX's cubin kernels use float or UNORM textures.
+DXGI_FORMAT typedFormat(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R32G32B32_TYPELESS: return DXGI_FORMAT_R32G32B32_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+    case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+    default: return format;
+    }
+}
+
+// `texture2DDesc` reads the description of a 2D, single-sample, single-array texture resource.
+bool texture2DDesc(ID3D11Resource *resource, D3D11_TEXTURE2D_DESC *desc) {
+    ID3D11Texture2D *texture = nullptr;
+    if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
+        return false;
+    }
+    texture->GetDesc(desc);
+    texture->Release();
+    return desc->ArraySize == 1 && desc->SampleDesc.Count == 1;
+}
+
+bool defaultUavDesc(ID3D11Resource *resource, D3D11_UNORDERED_ACCESS_VIEW_DESC *desc) {
+    D3D11_TEXTURE2D_DESC texture = {};
+    if (!texture2DDesc(resource, &texture)) {
+        return false;
+    }
+    *desc = {
+        .Format = typedFormat(texture.Format),
+        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+        .Texture2D = {.MipSlice = 0},
+    };
+    return true;
+}
+
+bool defaultSrvDesc(ID3D11Resource *resource, D3D11_SHADER_RESOURCE_VIEW_DESC *desc) {
+    D3D11_TEXTURE2D_DESC texture = {};
+    if (!texture2DDesc(resource, &texture)) {
+        return false;
+    }
+    *desc = {
+        .Format = typedFormat(texture.Format),
+        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+        .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1},
+    };
+    return true;
+}
+
+D3D11_SAMPLER_DESC defaultSamplerDesc() {
+    return {
+        .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .MipLODBias = 0,
+        .MaxAnisotropy = 1,
+        .ComparisonFunc = D3D11_COMPARISON_NEVER,
+        .BorderColor = {},
+        .MinLOD = 0,
+        .MaxLOD = D3D11_FLOAT32_MAX,
+    };
+}
+
+// `createCudaSurface` creates a DXVK UAV and returns its `vkGetImageViewHandleNVX` handle, which
+// is a CUDA surface object the cubin kernels can write to. NGX uses the returned UAV to look up
+// the underlying D3D11 resource for `NvAPI_D3D11_LaunchCubinShader`.
+uint32_t createCudaSurface(ID3D11Device *device,
+                           ID3D11Resource *resource,
+                           const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc,
+                           ID3D11UnorderedAccessView **out_view) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC fallback = {};
+    if (desc == nullptr) {
+        if (!defaultUavDesc(resource, &fallback)) {
+            return 0;
+        }
+        desc = &fallback;
+    }
+    ID3D11UnorderedAccessView *view = nullptr;
+    uint32_t handle = 0;
+    int status = Interop.create_uav(device, resource, desc, &view, &handle);
+    if (status != nvapi_ok || view == nullptr || handle == 0) {
+        core::writeLog("NVAPI shim: CreateUnorderedAccessView failed (%d, handle 0x%X).", status,
+                       handle);
+        return 0;
+    }
+    keepView(view);
+    *out_view = view;
+    return handle;
+}
+
+// `createCudaTextureObject` creates an SRV and a sampler, and returns their combined
+// `vkGetImageViewHandleNVX` handle, which is a CUDA texture object for the cubin kernels.
+uint32_t createCudaTextureObject(ID3D11Device *device,
+                                 ID3D11Resource *resource,
+                                 const D3D11_SHADER_RESOURCE_VIEW_DESC *srv_desc,
+                                 const D3D11_SAMPLER_DESC *sampler_desc,
+                                 ID3D11ShaderResourceView **out_srv) {
+    D3D11_SHADER_RESOURCE_VIEW_DESC fallback_srv = {};
+    if (srv_desc == nullptr) {
+        if (!defaultSrvDesc(resource, &fallback_srv)) {
+            return 0;
+        }
+        srv_desc = &fallback_srv;
+    }
+    D3D11_SAMPLER_DESC fallback_sampler = defaultSamplerDesc();
+    if (sampler_desc == nullptr) {
+        sampler_desc = &fallback_sampler;
+    }
+
+    ID3D11ShaderResourceView *srv = nullptr;
+    uint32_t srv_handle = 0;
+    int status = Interop.create_srv(device, resource, srv_desc, &srv, &srv_handle);
+    if (status != nvapi_ok || srv == nullptr) {
+        core::writeLog("NVAPI shim: CreateShaderResourceView failed (%d).", status);
+        return 0;
+    }
+    keepView(srv);
+
+    ID3D11SamplerState *sampler = nullptr;
+    uint32_t sampler_handle = 0;
+    status = Interop.create_sampler(device, sampler_desc, &sampler, &sampler_handle);
+    if (status != nvapi_ok || sampler == nullptr) {
+        core::writeLog("NVAPI shim: CreateSamplerState failed (%d).", status);
+        return 0;
+    }
+    keepView(sampler);
+
+    uint32_t texture_handle = 0;
+    status = Interop.get_cuda_texture_object(device, srv_handle, sampler_handle, &texture_handle);
+    if (status != nvapi_ok || texture_handle == 0) {
+        core::writeLog("NVAPI shim: GetCudaTextureObject failed (%d, handle 0x%X).", status,
+                       texture_handle);
+        return 0;
+    }
+    if (out_srv != nullptr) {
+        *out_srv = srv;
+    }
+    return texture_handle;
+}
+
+int getCudaIndependentViewObject(CudaIndependentViewParams *params) {
+    if (params == nullptr || params->struct_size_in < sizeof(*params)) {
+        return nvapi_invalid_argument;
+    }
+    params->struct_size_out = sizeof(*params);
+    if (params->device == nullptr || params->resource == nullptr) {
+        return nvapi_invalid_argument;
+    }
+    static bool has_logged = false;
+    if (!has_logged) {
+        has_logged = true;
+        core::writeLog("NVAPI shim: GetCudaIndependentViewObject type=%u resource=0x%llX.",
+                       params->type, core::hex(params->resource));
+    }
+
+    uint32_t handle = 0;
+    if (params->type == cuda_view_surface) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC existing_desc = {};
+        const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc =
+            static_cast<const D3D11_UNORDERED_ACCESS_VIEW_DESC *>(params->desc.desc);
+        if (params->desc.view != nullptr) {
+            static_cast<ID3D11UnorderedAccessView *>(params->desc.view)->GetDesc(&existing_desc);
+            desc = &existing_desc;
+        }
+        ID3D11UnorderedAccessView *view = nullptr;
+        handle = createCudaSurface(params->device, params->resource, desc, &view);
+        if (handle == 0) {
+            return nvapi_error;
+        }
+        params->desc.view = view;
+    } else if (params->type == cuda_view_texture) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC existing_desc = {};
+        const D3D11_SHADER_RESOURCE_VIEW_DESC *desc =
+            static_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(params->desc.desc);
+        if (params->desc.view != nullptr) {
+            static_cast<ID3D11ShaderResourceView *>(params->desc.view)->GetDesc(&existing_desc);
+            desc = &existing_desc;
+        }
+        ID3D11ShaderResourceView *view = nullptr;
+        handle = createCudaTextureObject(params->device, params->resource, desc, nullptr, &view);
+        if (handle == 0) {
+            return nvapi_error;
+        }
+        params->desc.view = view;
+    } else {
+        return nvapi_no_implementation;
+    }
+    params->handle = handle;
+    return nvapi_ok;
+}
+
+int getCudaMergedTextureSamplerObject(CudaMergedTextureSamplerParams *params) {
+    if (params == nullptr || params->struct_size_in < sizeof(*params)) {
+        return nvapi_invalid_argument;
+    }
+    params->struct_size_out = sizeof(*params);
+    if (params->device == nullptr || params->resource == nullptr) {
+        return nvapi_invalid_argument;
+    }
+    static bool has_logged = false;
+    if (!has_logged) {
+        has_logged = true;
+        core::writeLog("NVAPI shim: GetCudaMergedTextureSamplerObject resource=0x%llX.",
+                       core::hex(params->resource));
+    }
+
+    uint32_t handle = createCudaTextureObject(
+        params->device, params->resource,
+        static_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(params->tex_desc.desc),
+        static_cast<const D3D11_SAMPLER_DESC *>(params->sampler_desc.desc), nullptr);
+    if (handle == 0) {
+        return nvapi_error;
+    }
+    params->handle = handle;
+    return nvapi_ok;
+}
+
+// `queryInterfaceDetour` supplies the two missing D3D11 CUDA view interfaces on Wine/Proton and
+// forwards every other NVAPI interface to the original `nvapi_QueryInterface`.
+void *queryInterfaceDetour(uint32_t id) {
+    if (IsCudaViewShimActive) {
+        if (id == cuda_independent_view_id) {
+            return reinterpret_cast<void *>(&getCudaIndependentViewObject);
+        }
+        if (id == cuda_merged_texture_sampler_id) {
+            return reinterpret_cast<void *>(&getCudaMergedTextureSamplerObject);
+        }
+    }
+    return OriginalQueryInterface(id);
+}
+
+// `installCudaD3d11Interop` adds the missing NVAPI CUDA view interfaces when needed. Native
+// Windows NVAPI already provides them, so the hook is installed only on Wine/Proton. The NVAPI
+// library is intentionally left loaded, as NGX uses it too.
+bool installCudaD3d11Interop(std::string *error) {
+    HMODULE library = GetModuleHandleA("nvapi64.dll");
+    if (library == nullptr) {
+        library = LoadLibraryA("nvapi64.dll");
+    }
+    if (library == nullptr) {
+        *error = "NVAPI is not available (cannot load nvapi64.dll)";
+        return false;
+    }
+    auto query = reinterpret_cast<QueryInterfaceFunction>(
+        reinterpret_cast<void *>(GetProcAddress(library, "nvapi_QueryInterface")));
+    if (query == nullptr) {
+        *error = "NVAPI is not available (nvapi_QueryInterface is missing)";
+        return false;
+    }
+    if (query(cuda_independent_view_id) != nullptr &&
+        query(cuda_merged_texture_sampler_id) != nullptr) {
+        return true;
+    }
+    if (!resolveInterop(query, &Interop)) {
+        *error = "NVAPI has no D3D11 CUDA view support "
+                 "(required DXVK-NVAPI interfaces are missing)";
+        return false;
+    }
+    OriginalQueryInterface = query;
+    uint8_t *target = reinterpret_cast<uint8_t *>(query);
+    if (!core::createHook(target, &queryInterfaceDetour, &OriginalQueryInterface) ||
+        !core::enableHook(target)) {
+        *error = "NVAPI's query interface could not be hooked for D3D11 CUDA view support";
+        return false;
+    }
+    IsCudaViewShimActive = true;
+    core::writeLog("Installed the Linux NVAPI D3D11 CUDA view shim.");
+    return true;
+}
+
+
 // `isDlssAvailable` checks the capability `parameters` for DLSS support. When DLSS is not
 // available, it describes the cause and the NGX init result in `reason`.
 bool isDlssAvailable(NVSDK_NGX_Parameter *parameters, std::string *reason) {
@@ -333,6 +713,11 @@ namespace ngx {
 // `start` loads the NGX core library, starts NGX on `device` with `feature_folder` as its DLSS
 // and data folder, and checks DLSS support. An NVIDIA app override loads the driver's own DLSS.
 bool start(ID3D11Device *device, const std::wstring &feature_folder, std::string *error) {
+    // NGX cannot create a D3D11 DLSS feature without NVAPI's CUDA view interfaces. On Wine/Proton
+    // they are missing, so supply them from DXVK's NVX extensions before initializing NGX.
+    if (!installCudaD3d11Interop(error)) {
+        return false;
+    }
     if (!loadCore(Exports, error)) {
         return false;
     }
