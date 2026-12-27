@@ -71,6 +71,9 @@ bool install(uint8_t *present_function);
 // Turns DLSS on or off. The change applies from the next frame.
 void setEnabled(bool is_enabled);
 
+// Limits DLSS and post-processing to the render resolution instead of the final output.
+void setLimitToRenderResolution(bool is_enabled);
+
 }
 
 namespace camera {

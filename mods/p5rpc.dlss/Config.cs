@@ -28,4 +28,13 @@ public class Config : Configurable<Config>
     [DefaultValue(true)]
     [Display(Order = 2)]
     public bool FixAttachedMotion { get; set; } = true;
+
+    [Category("01. Upscaling")]
+    [DisplayName("Limit DLSS to render resolution")]
+    [Description("Runs DLSS and post-processing at the game's render resolution instead of the final output " +
+                 "resolution (much faster at 4K). The game then upscales to the final resolution as usual. " +
+                 "On = 1080p DLAA/post when render scale is 50% of 4K; applies straight away.")]
+    [DefaultValue(true)]
+    [Display(Order = 3)]
+    public bool LimitToRenderResolution { get; set; } = true;
 }

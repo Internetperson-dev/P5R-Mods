@@ -16,6 +16,7 @@ struct ModState {
     bool is_dlss_on;
     bool is_bias_on;        // "Sharper textures": texture LOD bias
     bool is_motion_fix_on;
+    bool is_render_res_limit_on;
     // Mod state, set by `mod::start` and `mod::setSuspended`
     bool is_suspended;
     bool is_installed;
@@ -31,13 +32,16 @@ void applySwitches(const ModState &State) {
     bool is_dlss_active = is_active && State.is_dlss_on;
     bool is_bias_active = is_active && State.is_bias_on;
     bool is_motion_fix_active = is_active && State.is_motion_fix_on;
+    bool is_render_res_limit_active = is_active && State.is_render_res_limit_on;
 
     render::setEnabled(is_dlss_active);
+    render::setLimitToRenderResolution(is_render_res_limit_active);
     texture_bias::setEnabled(is_bias_active);
     camera::setMotionFixEnabled(is_motion_fix_active);
-    core::writeLog("P5R DLSS v0.3.0: DLSS %s, sharper textures %s, attached-object motion fix %s.",
+    core::writeLog("P5R DLSS v0.3.1: DLSS %s, sharper textures %s, attached-object motion fix %s, render-res limit %s.",
                    is_dlss_active ? "on" : "off", is_bias_active ? "on" : "off",
-                   is_motion_fix_active ? "on" : "off");
+                   is_motion_fix_active ? "on" : "off",
+                   is_render_res_limit_active ? "on" : "off");
 }
 
 
@@ -77,6 +81,7 @@ void mod::applySettings(const core::Settings &Config) {
     Mod.is_dlss_on = core::getBool(Config, "UseDlss");
     Mod.is_bias_on = core::getBool(Config, "SharperTextures");
     Mod.is_motion_fix_on = core::getBool(Config, "FixAttachedMotion");
+    Mod.is_render_res_limit_on = core::getBool(Config, "LimitToRenderResolution");
     applySwitches(Mod);
 }
 

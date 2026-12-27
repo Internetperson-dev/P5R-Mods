@@ -162,6 +162,7 @@ std::mutex ShaderMutex;
 // The deferred context that records the g-buffer; a new present starts a frame at the next bind.
 constinit std::atomic<Context *> SceneContext = nullptr;
 constinit std::atomic<bool> IsEnabledNow = false;        // off until `mod::start` applies settings
+constinit std::atomic<bool> IsRenderResLimited = false;
 // Counted by the present hook only, because it can run on another thread than the render thread.
 constinit std::atomic<uint32_t> PresentCount = 0;
 std::mutex PendingMutex;
@@ -354,6 +355,9 @@ void beginGbuffer(Context *context,
     Scene.motion = motion;
     Scene.motion_format = Desc.Format;
     Scene.render_size = {Desc.Width, Desc.Height};
+    if (IsRenderResLimited.load(std::memory_order_relaxed)) {
+        Scene.output_size = Scene.render_size;
+    }
     depth->GetResource(&Scene.depth);
     Scene.is_upscaled = canUpscale(Scene.render_size);
     Scene.jitter =
@@ -772,6 +776,10 @@ bool install(uint8_t *present_function) {
 
 void setEnabled(bool is_enabled) {
     IsEnabledNow = is_enabled;
+}
+
+void setLimitToRenderResolution(bool is_enabled) {
+    IsRenderResLimited = is_enabled;
 }
 
 }        // --------------------- END namespace render ---------------------
