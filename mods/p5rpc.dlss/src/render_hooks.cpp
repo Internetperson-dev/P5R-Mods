@@ -330,7 +330,9 @@ void beginFrame() {
 bool canUpscale(dlss::Size RenderSize) {
     dlss::Size Output = Scene.output_size;
     bool is_allowed = IsEnabledNow.load(std::memory_order_relaxed) && !upscaler::isUnavailable();
-    bool fits_output = Output.width != 0 && RenderSize.width <= Output.width &&
+    bool has_size = RenderSize.width != 0 && RenderSize.height != 0 && Output.width != 0 &&
+                    Output.height != 0;
+    bool fits_output = has_size && RenderSize.width <= Output.width &&
                        RenderSize.height <= Output.height;
     return is_allowed && fits_output;
 }
@@ -358,7 +360,10 @@ void beginGbuffer(Context *context,
     if (IsRenderResLimited.load(std::memory_order_relaxed)) {
         Scene.output_size = Scene.render_size;
     }
-    depth->GetResource(&Scene.depth);
+    Scene.depth.Reset();
+    if (depth != nullptr) {
+        depth->GetResource(&Scene.depth);
+    }
     Scene.is_upscaled = canUpscale(Scene.render_size);
     Scene.jitter =
         camera::beginGbuffer(context, Scene.is_upscaled, Scene.render_size, Scene.output_size);
