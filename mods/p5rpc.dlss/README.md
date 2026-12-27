@@ -12,6 +12,7 @@ framework by Filippo Tarpini. The [Credits](#credits) section lists all the work
 | Use DLSS | On | DLSS replaces the game's scaling and anti-aliasing. Off: vanilla. |
 | Sharper textures | On | While DLSS runs, textures are sampled with a negative mipmap bias. They then keep the detail of the screen resolution. Off: textures keep the detail of the render resolution. |
 | Fix motion of attached objects | On | DLSS gets the correct motion for objects attached to a character, such as weapons. Off: DLSS gets the game's wrong motion for them. |
+| Limit DLSS to render resolution | On | Runs DLSS and post-processing at the game's render resolution instead of the final output resolution. Faster on Linux/4K (avoids 4K DLSS/post cost). The game then upscales to the final resolution as usual. Off: DLSS upscales to the final output resolution. |
 
 All settings apply at once, while the game runs.
 
@@ -77,6 +78,11 @@ DLAA and -2 at 50%.
 For objects attached to a bone, the game fills the previous transform with the transform of the next frame. Their
 motion vectors are then wrong. As in Luma, the mod keeps the transform of each object from the previous frame. Before
 the upload, it writes that transform into the previous transform.
+
+## Known issues
+
+- **Changing in-game render scale/resolution during gameplay can crash** (Linux/Proton especially). The mod resets DLSS/post state and waits a cooldown, but repeated mid-gameplay changes are still unsafe. Change render scale at a menu/load boundary or restart after changing it.
+- **Linux performance depends on the mode.** On Linux/Proton, DLSS runs through NGX + DXVK-NVAPI NVX/cubin interop. Use "Limit DLSS to render resolution" (default on) to avoid 4K DLSS/post-processing cost when the game is set to a high output resolution with a lower render scale.
 
 ## Notes
 
