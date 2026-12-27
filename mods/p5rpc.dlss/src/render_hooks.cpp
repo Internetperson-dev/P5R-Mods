@@ -356,6 +356,18 @@ void beginGbuffer(Context *context,
 
     dlss::Size NewRenderSize = {Desc.Width, Desc.Height};
     bool is_size_changed = !(NewRenderSize == Scene.render_size);
+    if (is_size_changed && Scene.render_size.width != 0) {
+        std::lock_guard lock(PendingMutex);
+        for (PendingFrame &entry : Pending) {
+            entry = {};
+        }
+        PendingCount.store(0, std::memory_order_relaxed);
+        Scene.partial.Reset();
+        Scene.has_split = false;
+        Scene.was_upscaled = false;
+        core::writeLog("Render size changed to %ux%u; resetting DLSS state.",
+                       NewRenderSize.width, NewRenderSize.height);
+    }
     Scene.motion = motion;
     Scene.motion_format = Desc.Format;
     Scene.render_size = NewRenderSize;
