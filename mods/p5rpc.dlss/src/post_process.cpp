@@ -509,4 +509,14 @@ void endFrame() {
     SceneColor.Reset();
 }
 
+// `reset` clears all post-process state after a render-size change.
+void reset() {
+    Assignments.clear();
+    Replacements.clear();
+    MergedColor = {};
+    SceneColor.Reset();
+    FrameRenderSize = {};
+    FrameOutputSize = {};
+}
+
 }        // --------------------- END namespace post_process ---------------------

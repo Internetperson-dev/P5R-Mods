@@ -137,6 +137,9 @@ bool onDraw(ID3D11DeviceContext *context,
 // Marks the replacement textures as free for the next frame, and releases the scene color.
 void endFrame();
 
+// Clears post-process state after a render-size change.
+void reset();
+
 }
 
 namespace upscaler {
