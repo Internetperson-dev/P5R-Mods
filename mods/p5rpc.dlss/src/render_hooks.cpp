@@ -354,9 +354,11 @@ void beginGbuffer(Context *context,
         core::writeLog("Scene context found at 0x%llX.", core::hex(context));
     }
 
+    dlss::Size NewRenderSize = {Desc.Width, Desc.Height};
+    bool is_size_changed = !(NewRenderSize == Scene.render_size);
     Scene.motion = motion;
     Scene.motion_format = Desc.Format;
-    Scene.render_size = {Desc.Width, Desc.Height};
+    Scene.render_size = NewRenderSize;
     if (IsRenderResLimited.load(std::memory_order_relaxed)) {
         Scene.output_size = Scene.render_size;
     }
@@ -364,7 +366,7 @@ void beginGbuffer(Context *context,
     if (depth != nullptr) {
         depth->GetResource(&Scene.depth);
     }
-    Scene.is_upscaled = canUpscale(Scene.render_size);
+    Scene.is_upscaled = !is_size_changed && canUpscale(Scene.render_size);
     Scene.jitter =
         camera::beginGbuffer(context, Scene.is_upscaled, Scene.render_size, Scene.output_size);
     texture_bias::update(Scene.is_upscaled, Scene.render_size, Scene.output_size);
