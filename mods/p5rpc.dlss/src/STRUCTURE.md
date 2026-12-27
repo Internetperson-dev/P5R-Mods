@@ -108,6 +108,11 @@ NVSDK_NGX_Parameter_GetULL
 NVSDK_NGX_D3D11_CreateFeature: Exports
 NVSDK_NGX_D3D11_EvaluateFeature_C: Exports
 start: Exports, CapabilityParameters
+  |-- installCudaD3d11Interop: Interop, OriginalQueryInterface, IsCudaViewShimActive, OriginalIndependentView, OriginalMergedView
+  |   |-- resolveInterop
+  |   |-- isWine
+  |   |-- createHook (core), enableHook (core), writeLog (core)
+  |   `-- (installs or calls queryInterfaceDetour, independentViewDetour, mergedViewDetour)
   |-- loadCore
   |   `-- resolve
   |-- formatResult
@@ -118,6 +123,23 @@ start: Exports, CapabilityParameters
   (installs or calls writeNgxLog)
 getCapabilityParameters: CapabilityParameters
 releaseFeature: Exports
+queryInterfaceDetour: IsCudaViewShimActive, OriginalQueryInterface
+  `-- (returns getCudaIndependentViewObject or getCudaMergedTextureSamplerObject)
+independentViewDetour: OriginalIndependentView
+  `-- getCudaIndependentViewObject
+mergedViewDetour: OriginalMergedView
+  `-- getCudaMergedTextureSamplerObject
+getCudaIndependentViewObject
+  |-- createCudaSurface
+  |   |-- defaultUavDesc
+  |   |   `-- texture2DDesc
+  |   `-- keepView
+  `-- createCudaTextureObject
+      |-- defaultSrvDesc
+      |   `-- texture2DDesc
+      `-- keepView
+getCudaMergedTextureSamplerObject
+  `-- createCudaTextureObject
 ```
 
 ## post_process.cpp: redirects the post effects of a frame to output-size textures

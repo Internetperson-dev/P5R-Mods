@@ -394,6 +394,9 @@ uint32_t createCudaSurface(ID3D11Device *device,
     return handle;
 }
 
+constinit ID3D11Device *CachedSamplerDevice = nullptr;
+constinit uint32_t CachedDefaultSamplerHandle = 0;
+
 // `createCudaTextureObject` creates an SRV and a sampler, and returns their combined
 // `vkGetImageViewHandleNVX` handle, which is a CUDA texture object for the cubin kernels.
 uint32_t createCudaTextureObject(ID3D11Device *device,
@@ -409,7 +412,8 @@ uint32_t createCudaTextureObject(ID3D11Device *device,
         srv_desc = &fallback_srv;
     }
     D3D11_SAMPLER_DESC fallback_sampler = defaultSamplerDesc();
-    if (sampler_desc == nullptr) {
+    bool uses_default_sampler = sampler_desc == nullptr;
+    if (uses_default_sampler) {
         sampler_desc = &fallback_sampler;
     }
 
@@ -422,14 +426,22 @@ uint32_t createCudaTextureObject(ID3D11Device *device,
     }
     keepView(srv);
 
-    ID3D11SamplerState *sampler = nullptr;
     uint32_t sampler_handle = 0;
-    status = Interop.create_sampler(device, sampler_desc, &sampler, &sampler_handle);
-    if (status != nvapi_ok || sampler == nullptr) {
-        core::writeLog("NVAPI shim: CreateSamplerState failed (%d).", status);
-        return 0;
+    if (uses_default_sampler && device == CachedSamplerDevice && CachedDefaultSamplerHandle != 0) {
+        sampler_handle = CachedDefaultSamplerHandle;
+    } else {
+        ID3D11SamplerState *sampler = nullptr;
+        status = Interop.create_sampler(device, sampler_desc, &sampler, &sampler_handle);
+        if (status != nvapi_ok || sampler == nullptr) {
+            core::writeLog("NVAPI shim: CreateSamplerState failed (%d).", status);
+            return 0;
+        }
+        keepView(sampler);
+        if (uses_default_sampler) {
+            CachedSamplerDevice = device;
+            CachedDefaultSamplerHandle = sampler_handle;
+        }
     }
-    keepView(sampler);
 
     uint32_t texture_handle = 0;
     status = Interop.get_cuda_texture_object(device, srv_handle, sampler_handle, &texture_handle);
@@ -535,6 +547,39 @@ void *queryInterfaceDetour(uint32_t id) {
     return OriginalQueryInterface(id);
 }
 
+using IndependentViewFunction = int (*)(CudaIndependentViewParams *);
+using MergedViewFunction = int (*)(CudaMergedTextureSamplerParams *);
+
+constinit IndependentViewFunction OriginalIndependentView = nullptr;
+constinit MergedViewFunction OriginalMergedView = nullptr;
+
+// `independentViewDetour` falls back to the shim when a non-null DXVK-NVAPI stub reports no
+// implementation; NGX may have cached the stub pointer before the query-interface hook.
+int independentViewDetour(CudaIndependentViewParams *params) {
+    if (OriginalIndependentView != nullptr) {
+        int status = OriginalIndependentView(params);
+        if (status != nvapi_no_implementation) {
+            return status;
+        }
+    }
+    return getCudaIndependentViewObject(params);
+}
+
+int mergedViewDetour(CudaMergedTextureSamplerParams *params) {
+    if (OriginalMergedView != nullptr) {
+        int status = OriginalMergedView(params);
+        if (status != nvapi_no_implementation) {
+            return status;
+        }
+    }
+    return getCudaMergedTextureSamplerObject(params);
+}
+
+bool isWine() {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+}
+
 // `installCudaD3d11Interop` adds the missing NVAPI CUDA view interfaces when needed. Native
 // Windows NVAPI already provides them, so the hook is installed only on Wine/Proton. The NVAPI
 // library is intentionally left loaded, as NGX uses it too.
@@ -553,8 +598,9 @@ bool installCudaD3d11Interop(std::string *error) {
         *error = "NVAPI is not available (nvapi_QueryInterface is missing)";
         return false;
     }
-    if (query(cuda_independent_view_id) != nullptr &&
-        query(cuda_merged_texture_sampler_id) != nullptr) {
+    void *independent = query(cuda_independent_view_id);
+    void *merged = query(cuda_merged_texture_sampler_id);
+    if (independent != nullptr && merged != nullptr && !isWine()) {
         return true;
     }
     if (!resolveInterop(query, &Interop)) {
@@ -570,6 +616,24 @@ bool installCudaD3d11Interop(std::string *error) {
         return false;
     }
     IsCudaViewShimActive = true;
+
+    // Some DXVK-NVAPI builds expose stub functions that return -3. NGX may already have cached
+    // those pointers, so hook the stubs directly as well.
+    if (independent != nullptr) {
+        OriginalIndependentView = reinterpret_cast<IndependentViewFunction>(independent);
+        uint8_t *function_target = reinterpret_cast<uint8_t *>(independent);
+        if (core::createHook(function_target, &independentViewDetour, &OriginalIndependentView)) {
+            core::enableHook(function_target);
+        }
+    }
+    if (merged != nullptr) {
+        OriginalMergedView = reinterpret_cast<MergedViewFunction>(merged);
+        uint8_t *function_target = reinterpret_cast<uint8_t *>(merged);
+        if (core::createHook(function_target, &mergedViewDetour, &OriginalMergedView)) {
+            core::enableHook(function_target);
+        }
+    }
+
     core::writeLog("Installed the Linux NVAPI D3D11 CUDA view shim.");
     return true;
 }

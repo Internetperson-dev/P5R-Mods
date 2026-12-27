@@ -152,6 +152,8 @@ constinit std::atomic<bool> IsDlssUnavailable = false;
 constinit bool HasStarted = false;
 // The most recent DLSS error in the log. `logFailure` skips repeats of it.
 constinit NVSDK_NGX_Result LastLoggedResult = NVSDK_NGX_Result_Success;
+constinit int EvaluationFailures = 0;
+constexpr int max_evaluation_failures = 3;
 
 
 // `convertToWide` converts UTF-8 text to UTF-16, for the folder path that NGX takes.
@@ -186,12 +188,12 @@ dlss::ComPtr<ID3D11ComputeShader> createComputeShader(ID3D11Device *device, cons
 // `createPipeline` creates the decode and merge shaders, their constant buffer, and the merge
 // shader's bilinear clamp sampler. On failure, it logs it and returns an empty `Pipeline`.
 Pipeline createPipeline(ID3D11Device *device) {
-    // `writeConstants` fills the buffer with `UpdateSubresource` on each upscaled frame.
+    // `writeConstants` maps the buffer every frame, so the buffer is writable by the CPU.
     D3D11_BUFFER_DESC Buffer = {
         .ByteWidth = sizeof(ShaderConstants),
-        .Usage = D3D11_USAGE_DEFAULT,
+        .Usage = D3D11_USAGE_DYNAMIC,
         .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
-        .CPUAccessFlags = 0,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
         .MiscFlags = 0,
         .StructureByteStride = 0,
     };
@@ -364,7 +366,12 @@ void writeConstants(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inp
         .render_scale = render_height / output_height,
         .padding = {},
     };
-    immediate->UpdateSubresource(ComputePipeline.constants.Get(), 0, nullptr, &Constants, 0, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(immediate->Map(ComputePipeline.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                                 &mapped))) {
+        *static_cast<ShaderConstants *>(mapped.pData) = Constants;
+        immediate->Unmap(ComputePipeline.constants.Get(), 0);
+    }
 }
 
 
@@ -383,11 +390,7 @@ void runCompute(ID3D11DeviceContext *immediate,
                 ID3D11UnorderedAccessView *output,
                 dlss::Size OutputSize) {
 
-    ID3D11Buffer *constants = ComputePipeline.constants.Get();
-    ID3D11SamplerState *sampler = ComputePipeline.linear_clamp.Get();
     immediate->CSSetShader(shader, nullptr, 0);
-    immediate->CSSetConstantBuffers(0, 1, &constants);
-    immediate->CSSetSamplers(0, 1, &sampler);
     immediate->CSSetShaderResources(0, input_count, inputs);
     immediate->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
     immediate->Dispatch(countGroups(OutputSize.width), countGroups(OutputSize.height), 1);
@@ -510,8 +513,14 @@ bool evaluate(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inputs, b
         NGX_D3D11_EVALUATE_DLSS_EXT(immediate, DlssFeature.handle, parameters, &Evaluation);
     if (NVSDK_NGX_FAILED(result)) {
         logFailure("evaluation", result);
+        EvaluationFailures++;
+        if (EvaluationFailures >= max_evaluation_failures) {
+            IsDlssUnavailable = true;
+            core::writeLog("DLSS is off: stopping evaluation after repeated failures.");
+        }
         return false;
     }
+    EvaluationFailures = 0;
     return true;
 }
 
@@ -542,30 +551,40 @@ bool hasMatchingSizes(const dlss::FrameInputs &Inputs) {
 void upscale(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inputs) {
     // The shaders and NGX start on the first upscaled frame; after a failure, the render hooks
     // stop upscaling, and without the shaders, `upscale` does nothing.
-    dlss::ComPtr<ID3D11Device> device;
-    immediate->GetDevice(&device);
+    static ID3D11Device *Device = nullptr;
+    if (Device == nullptr) {
+        immediate->GetDevice(&Device);
+        if (Device == nullptr) {
+            return;
+        }
+    }
     if (!HasStarted) {
         HasStarted = true;
-        ComputePipeline = createPipeline(device.Get());
-        IsDlssUnavailable = ComputePipeline.merge == nullptr || !startNgx(device.Get());
+        ComputePipeline = createPipeline(Device);
+        IsDlssUnavailable = ComputePipeline.merge == nullptr || !startNgx(Device);
     }
-    if (ComputePipeline.merge == nullptr || !prepareTargets(device.Get(), Inputs)) {
+    if (ComputePipeline.merge == nullptr || !prepareTargets(Device, Inputs)) {
         return;
     }
 
     ID3D11ShaderResourceView *color =
-        findSrv(device.Get(), &ColorView, Inputs.color.Get(), Inputs.color_format);
+        findSrv(Device, &ColorView, Inputs.color.Get(), Inputs.color_format);
     ID3D11ShaderResourceView *motion =
-        findSrv(device.Get(), &MotionView, Inputs.motion.Get(), Inputs.motion_format);
+        findSrv(Device, &MotionView, Inputs.motion.Get(), Inputs.motion_format);
     ID3D11UnorderedAccessView *merged =
-        findUav(device.Get(), &MergedView, Inputs.merged.Get(), Inputs.color_format);
+        findUav(Device, &MergedView, Inputs.merged.Get(), Inputs.color_format);
     if (color == nullptr || motion == nullptr || merged == nullptr) {
         return;
     }
     writeConstants(immediate, Inputs);
 
+    ID3D11Buffer *constants = ComputePipeline.constants.Get();
+    ID3D11SamplerState *sampler = ComputePipeline.linear_clamp.Get();
+
     bool is_upscaled = false;
     if (!IsDlssUnavailable && hasMatchingSizes(Inputs)) {
+        immediate->CSSetConstantBuffers(0, 1, &constants);
+        immediate->CSSetSamplers(0, 1, &sampler);
         runCompute(immediate, ComputePipeline.decode.Get(), &motion, 1,
                    ModTextures.motion_uav.Get(), Inputs.render_size);
         std::optional<bool> is_new = prepareFeature(immediate, Inputs);
@@ -573,7 +592,10 @@ void upscale(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inputs) {
     }
 
     // The post-processing reads the merged texture in place of the scene color, so that the
-    // merge shader writes it on every frame, even when DLSS fails.
+    // merge shader writes it on every frame, even when DLSS fails. DLSS may have overwritten
+    // the compute bindings, so the constants and sampler are bound again here.
+    immediate->CSSetConstantBuffers(0, 1, &constants);
+    immediate->CSSetSamplers(0, 1, &sampler);
     ID3D11ShaderResourceView *merge_inputs[] = {
         is_upscaled ? ModTextures.upscaled_srv.Get() : color, color};
     runCompute(immediate, ComputePipeline.merge.Get(), merge_inputs, 2, merged,
