@@ -157,6 +157,7 @@ SceneFrame &Scene = *new SceneFrame();
 std::array<PendingFrame, pending_limit> &Pending = *new std::array<PendingFrame, pending_limit>();
 
 constinit std::atomic<int> ShaderCount = 0;
+constinit int SizeChangeCooldown = 0;
 std::mutex ShaderMutex;
 
 // The deferred context that records the g-buffer; a new present starts a frame at the next bind.
@@ -289,6 +290,9 @@ bool takePending(ID3D11CommandList *remainder, PendingFrame *Entry) {
 // `beginFrame` resets the frame state at the first target bind after a present. It reads the
 // output size and the DLSS history state from the frame that just ended.
 void beginFrame() {
+    if (SizeChangeCooldown > 0) {
+        SizeChangeCooldown--;
+    }
     Scene.seen_presents = PresentCount.load(std::memory_order_relaxed);
 
     // The scene context is forgotten after `scene_idle_frame_limit` frames without a g-buffer, as
@@ -365,6 +369,7 @@ void beginGbuffer(Context *context,
         Scene.partial.Reset();
         Scene.has_split = false;
         Scene.was_upscaled = false;
+        SizeChangeCooldown = 60;
         core::writeLog("Render size changed to %ux%u; resetting DLSS state.",
                        NewRenderSize.width, NewRenderSize.height);
     }
@@ -378,7 +383,7 @@ void beginGbuffer(Context *context,
     if (depth != nullptr) {
         depth->GetResource(&Scene.depth);
     }
-    Scene.is_upscaled = !is_size_changed && canUpscale(Scene.render_size);
+    Scene.is_upscaled = !is_size_changed && SizeChangeCooldown == 0 && canUpscale(Scene.render_size);
     Scene.jitter =
         camera::beginGbuffer(context, Scene.is_upscaled, Scene.render_size, Scene.output_size);
     texture_bias::update(Scene.is_upscaled, Scene.render_size, Scene.output_size);
