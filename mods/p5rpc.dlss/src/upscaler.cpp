@@ -617,10 +617,9 @@ bool isUnavailable() {
 
 // `reset` drops the DLSS feature and targets so the next frame recreates them.
 void reset() {
-    if (DlssFeature.handle != nullptr) {
-        ngx::releaseFeature(DlssFeature.handle);
-        DlssFeature = {};
-    }
+    // The NGX handle is intentionally not released here: releasing during a live resize can crash
+    // on Linux/NGX. The handle is leaked and recreated on the next frame.
+    DlssFeature = {};
     ModTextures = {};
     ColorView = {};
     MotionView = {};
