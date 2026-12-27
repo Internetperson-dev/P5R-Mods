@@ -370,6 +370,8 @@ void beginGbuffer(Context *context,
         Scene.has_split = false;
         Scene.was_upscaled = false;
         SizeChangeCooldown = 60;
+        camera::endScene();
+        post_process::endFrame();
         core::writeLog("Render size changed to %ux%u; resetting DLSS state.",
                        NewRenderSize.width, NewRenderSize.height);
     }
@@ -384,6 +386,9 @@ void beginGbuffer(Context *context,
         depth->GetResource(&Scene.depth);
     }
     Scene.is_upscaled = !is_size_changed && SizeChangeCooldown == 0 && canUpscale(Scene.render_size);
+    if (is_size_changed) {
+        return;
+    }
     Scene.jitter =
         camera::beginGbuffer(context, Scene.is_upscaled, Scene.render_size, Scene.output_size);
     texture_bias::update(Scene.is_upscaled, Scene.render_size, Scene.output_size);
