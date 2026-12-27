@@ -477,4 +477,14 @@ void endScene() {
     IsJitterActive = false;
 }
 
+// `reset` clears jitter state after a render-size change.
+void reset() {
+    IsInGbufferPass = false;
+    IsJitterActive = false;
+    HasJitteredUpload = false;
+    IsUploadJittered = false;
+    FrameJitter = {};
+    MotionSize = {};
+}
+
 }        // --------------------- END namespace camera ---------------------

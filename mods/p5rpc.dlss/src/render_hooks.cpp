@@ -370,7 +370,7 @@ void beginGbuffer(Context *context,
         Scene.has_split = false;
         Scene.was_upscaled = false;
         SizeChangeCooldown = 300;
-        camera::endScene();
+        camera::reset();
         post_process::reset();
         upscaler::reset();
         core::writeLog("Render size changed to %ux%u; resetting DLSS state.",

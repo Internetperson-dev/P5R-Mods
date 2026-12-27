@@ -102,6 +102,9 @@ void endGbuffer();
 // Ends the scene before post-processing. Later camera uploads get no jitter.
 void endScene();
 
+// Resets camera jitter state after a render-size change.
+void reset();
+
 }
 
 namespace texture_bias {
