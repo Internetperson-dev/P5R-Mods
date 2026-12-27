@@ -615,4 +615,18 @@ bool isUnavailable() {
     return IsDlssUnavailable;
 }
 
+// `reset` drops the DLSS feature and targets so the next frame recreates them.
+void reset() {
+    if (DlssFeature.handle != nullptr) {
+        ngx::releaseFeature(DlssFeature.handle);
+        DlssFeature = {};
+    }
+    ModTextures = {};
+    ColorView = {};
+    MotionView = {};
+    MergedView = {};
+    LastLoggedResult = NVSDK_NGX_Result_Success;
+    EvaluationFailures = 0;
+}
+
 }        // --------------------- END namespace upscaler ---------------------

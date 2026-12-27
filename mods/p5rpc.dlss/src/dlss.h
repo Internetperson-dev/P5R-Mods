@@ -149,6 +149,9 @@ void upscale(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inputs);
 // runtime for DLSS.
 bool isUnavailable();
 
+// Resets the DLSS feature and targets after a render-size change.
+void reset();
+
 }
 
 namespace shaders {
