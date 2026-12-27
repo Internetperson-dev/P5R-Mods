@@ -35,7 +35,7 @@ void applySwitches(const ModState &State) {
     render::setEnabled(is_dlss_active);
     texture_bias::setEnabled(is_bias_active);
     camera::setMotionFixEnabled(is_motion_fix_active);
-    core::writeLog("DLSS %s, sharper textures %s, attached-object motion fix %s.",
+    core::writeLog("P5R DLSS v0.3.0: DLSS %s, sharper textures %s, attached-object motion fix %s.",
                    is_dlss_active ? "on" : "off", is_bias_active ? "on" : "off",
                    is_motion_fix_active ? "on" : "off");
 }

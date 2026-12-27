@@ -798,7 +798,7 @@ bool start(ID3D11Device *device, const std::wstring &feature_folder, std::string
         .LoggingInfo =
             {
                 .LoggingCallback = writeNgxLog,
-                .MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON,
+                .MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF,
                 .DisableOtherLoggingSinks = true,
             },
     };
